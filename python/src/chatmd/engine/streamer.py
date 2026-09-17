@@ -14,6 +14,7 @@ editor watching the file would lose track of it if the inode were swapped.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
 from dataclasses import dataclass, field
 from enum import StrEnum
@@ -67,6 +68,13 @@ CMD_NAMESPACE_PREFIX = "<" + "cmd:"
 MAX_SERVER_RETRIES = 5
 MAX_TOKEN_RETRIES = 10
 MAX_BACKOFF_SECONDS = 32.0
+
+#: How often a running turn re-checks that the block it is writing into still
+#: holds everything it has written. Token batches can be seconds apart (a long
+#: tool call, a slow first token), so waiting for the next batch to notice the
+#: user deleted the block would keep the request alive long after it stopped
+#: being wanted.
+TARGET_POLL_INTERVAL = 0.3
 
 
 class StreamOutcome(StrEnum):
@@ -150,6 +158,83 @@ class FileStreamer:
         self.client.cancel()
 
     async def run(
+        self,
+        messages: list[MessageParam],
+        system_prompt: str,
+        tools: list[NativeToolDefinition],
+    ) -> StreamResult:
+        """Stream a turn, watching the file so edits to it stop the turn promptly."""
+        work = asyncio.create_task(self._run_with_retries(messages, system_prompt, tools))
+        watchdog = asyncio.create_task(self._watch_target())
+        try:
+            done, _ = await asyncio.wait((work, watchdog), return_when=asyncio.FIRST_COMPLETED)
+            if work in done:
+                return work.result()
+            # The block was edited away. The client has been told to stop, but a
+            # provider that does not honour that promptly would keep this turn
+            # alive, so stop waiting on it. Writes are synchronous, so cancelling
+            # here can only land between them, never inside one.
+            work.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await work
+            return StreamResult(
+                StreamOutcome.ABORTED,
+                usage=getattr(self.client, "last_usage", None),
+                characters_written=len(self.state.written),
+            )
+        finally:
+            watchdog.cancel()
+
+    async def _watch_target(self) -> None:
+        """Cancel the turn as soon as the block it writes into stops matching it.
+
+        The write path makes the same check before every insert, but batches can be
+        seconds apart, so on its own it would leave the request running long after
+        the block it was filling had been deleted.
+        """
+        checked: tuple[int, int] | None = None
+        while True:
+            await asyncio.sleep(TARGET_POLL_INTERVAL)
+            if not self.state.active or self.state.is_handling_tool_call:
+                continue
+            # Re-reading a multi-megabyte chat three times a second is worth
+            # avoiding while nothing has touched it, which is exactly the long
+            # wait -- a slow first token, a running tool -- this poll exists for.
+            try:
+                info = self.path.stat()
+                stamp = (info.st_size, info.st_mtime_ns)
+            except OSError:
+                stamp = None
+            if stamp is not None and stamp == checked:
+                continue
+            if self._target_is_valid():
+                checked = stamp
+                continue
+            logger.warning(
+                "Assistant block in %s no longer matches what was streamed, cancelling",
+                self.path,
+            )
+            self.cancel()
+            return
+
+    def _target_is_valid(self) -> bool:
+        """Whether the file still holds this turn's text where this turn writes it.
+
+        Same check as :meth:`_append` makes before inserting, minus the insert: a
+        turn that has written nothing still needs an empty assistant block to write
+        into, so deleting the block right after it appeared invalidates it too.
+        """
+        try:
+            text = self._read()
+        except OSError as error:
+            logger.error("Could not read %s: %s", self.path, error)
+            return False
+        content_start = self._target_content_start(text)
+        if content_start is None:
+            return False
+        return text.startswith(self.state.written, content_start)
+
+    async def _run_with_retries(
         self,
         messages: list[MessageParam],
         system_prompt: str,

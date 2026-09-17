@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import re
 from collections.abc import AsyncIterator, Sequence
 from pathlib import Path
@@ -88,29 +89,64 @@ def _item_data(item: object) -> dict[str, Any]:
     return {"value": str(item)}
 
 
+#: Fields of a thread item that describe its outcome rather than its call, so they
+#: belong in the tool result (or nowhere) instead of in the rendered parameters.
+_RESULT_KEYS = (
+    "aggregatedOutput",
+    "commandActions",
+    "durationMs",
+    "exitCode",
+    "result",
+    "results",
+    "error",
+    "status",
+    "id",
+    "type",
+)
+
+
 def _tool_input(item: object) -> dict[str, Any]:
     data = _item_data(item)
-    for key in (
-        "aggregatedOutput",
-        "durationMs",
-        "exitCode",
-        "result",
-        "error",
-        "status",
-        "id",
-        "type",
-    ):
+    for key in _RESULT_KEYS:
         data.pop(key, None)
     return data
+
+
+def _has_input(data: dict[str, Any]) -> bool:
+    """Whether an item carries enough of its own call to be worth writing out.
+
+    Codex emits an item as soon as the call is dispatched, and for several item
+    types the fields describing the call -- a web search's query above all -- are
+    still empty then and only arrive with the completed item. Writing the call on
+    sight produced tool blocks with empty parameters, so a call with no input yet
+    waits for completion instead.
+    """
+    return any(
+        value.strip() if isinstance(value, str) else value
+        for value in data.values()
+        if value is not None
+    )
 
 
 def _tool_result(item: object) -> str:
     data = _item_data(item)
     output = data.get("aggregatedOutput")
-    if isinstance(output, str):
+    if isinstance(output, str) and output.strip():
         return output
+    # Standalone web search returns its hits out of band, as opaque JSON.
+    results = data.get("results")
+    if results:
+        return results if isinstance(results, str) else json.dumps(results, indent=2)
     status = str(data.get("status", ""))
-    return "Tool execution failed" if "fail" in status.lower() else "Completed"
+    if "fail" in status.lower():
+        return "Tool execution failed"
+    exit_code = data.get("exitCode")
+    if exit_code is not None:
+        return f"Exited with code {exit_code}, no output"
+    query = data.get("query")
+    if isinstance(query, str) and query.strip():
+        return f"Searched: {query}"
+    return "Completed"
 
 
 class CodexSdkClient:
@@ -126,6 +162,35 @@ class CodexSdkClient:
         self.last_usage: Usage | None = None
         self._active_handle: Any | None = None
         self._mcp_bridge = mcp_bridge
+
+    @staticmethod
+    def _tool_identity(
+        item: object, lease: SdkMcpBridgeLease | None
+    ) -> tuple[str, bool, dict[str, Any]] | None:
+        """The tool name, whether it is a server-side tool, and its call parameters.
+
+        Returns ``None`` for thread items that are not tool calls at all.
+        """
+        if isinstance(item, McpToolCallThreadItem):
+            server = (
+                lease.codex_server_names.get(item.server, item.server)
+                if lease is not None
+                else item.server
+            )
+            arguments = item.arguments
+            return (
+                f"{server}.{item.tool}",
+                False,
+                arguments
+                if isinstance(arguments, dict)
+                else {}
+                if arguments is None
+                else {"value": arguments},
+            )
+        builtin = _TOOL_NAMES.get(getattr(item, "type", ""))
+        if builtin is None:
+            return None
+        return builtin, True, _tool_input(item)
 
     def cancel(self) -> None:
         handle = self._active_handle
@@ -238,6 +303,8 @@ class CodexSdkClient:
         effort = _reasoning_effort(effort_value)
         summary = turn_options.get("summary")
         tool_names: dict[str, tuple[str, bool]] = {}
+        #: Calls seen without any parameters yet, written out once they complete.
+        pending_tools: set[str] = set()
 
         async with AsyncCodex(codex_config) as codex:
             thread = await codex.thread_start(
@@ -293,41 +360,38 @@ class CodexSdkClient:
                         continue
                     if isinstance(payload, ItemStartedNotification):
                         item = payload.item.root
-                        if isinstance(item, McpToolCallThreadItem):
-                            server_name = (
-                                lease.codex_server_names.get(item.server, item.server)
-                                if lease is not None
-                                else item.server
-                            )
-                            name = f"{server_name}.{item.tool}"
-                            tool_names[item.id] = (name, False)
-                            arguments = item.arguments
-                            yield ToolUseDelta(
-                                id=item.id,
-                                name=name,
-                                input=arguments
-                                if isinstance(arguments, dict)
-                                else {"value": arguments},
-                                server_tool=False,
-                            )
+                        identity = self._tool_identity(item, lease)
+                        if identity is None:
                             continue
-                        item_type = getattr(item, "type", "")
-                        builtin_name = _TOOL_NAMES.get(item_type)
-                        if builtin_name is not None:
-                            tool_names[item.id] = (builtin_name, True)
-                            yield ToolUseDelta(
-                                id=item.id,
-                                name=builtin_name,
-                                input=_tool_input(item),
-                                server_tool=True,
-                            )
+                        name, server_tool, tool_input = identity
+                        tool_names[item.id] = (name, server_tool)
+                        # Hold the call back until it has parameters to show; the
+                        # completed item below writes it out either way.
+                        if not _has_input(tool_input):
+                            pending_tools.add(item.id)
+                            continue
+                        yield ToolUseDelta(
+                            id=item.id,
+                            name=name,
+                            input=tool_input,
+                            server_tool=server_tool,
+                        )
                         continue
                     if isinstance(payload, ItemCompletedNotification):
                         item = payload.item.root
-                        identity = tool_names.get(getattr(item, "id", ""))
-                        if identity is None:
+                        started = tool_names.get(getattr(item, "id", ""))
+                        if started is None:
                             continue
-                        name, server_tool = identity
+                        name, server_tool = started
+                        if item.id in pending_tools:
+                            pending_tools.discard(item.id)
+                            completed = self._tool_identity(item, lease)
+                            yield ToolUseDelta(
+                                id=item.id,
+                                name=name,
+                                input=completed[2] if completed is not None else {},
+                                server_tool=server_tool,
+                            )
                         if isinstance(item, McpToolCallThreadItem):
                             result: object = item.result or (
                                 item.error.message if item.error else "No result"

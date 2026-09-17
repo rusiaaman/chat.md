@@ -72,6 +72,15 @@ const CMD_PARAM_TAGS =
   '\u003ccmd:param name="..."\u003e...\u003c/cmd:param\u003e';
 
 /**
+ * How often an active stream re-checks that the block it is writing into still
+ * holds everything it has written. Token batches can be seconds apart (a long
+ * tool call, a slow first token), so waiting for the next batch to notice the
+ * user deleted the block would keep the request alive long after it stopped
+ * being wanted.
+ */
+const STREAM_TARGET_POLL_INTERVAL_MS = 300;
+
+/**
  * Service for streaming LLM responses
  */
 export class StreamingService {
@@ -350,6 +359,44 @@ export class StreamingService {
       );
     }
     return true;
+  }
+
+  /**
+   * Whether the document still holds what this turn has written, in the block
+   * this turn is writing into. This is the same check the write path makes before
+   * inserting tokens, minus the insert: the target block is located the same way,
+   * and the text at its start has to begin with every token streamed so far.
+   *
+   * A stream that has not written anything yet needs an empty assistant block to
+   * write into, so deleting the block right after it appeared invalidates it too.
+   */
+  private streamTargetIsValid(streamer: StreamerState): boolean {
+    const text = this.document.getText();
+    const blockStart = this.findBlockStartPosition(text, streamer, true);
+    if (blockStart === -1) return false;
+    return text.startsWith(streamer.tokens.join(""), blockStart);
+  }
+
+  /**
+   * Polls the document while a turn is in flight and cancels the turn as soon as
+   * the block it is streaming into stops matching what it wrote, rather than
+   * waiting for the next token batch to discover it.
+   */
+  private startStreamTargetWatchdog(streamer: StreamerState): NodeJS.Timeout {
+    return setInterval(() => {
+      if (!streamer.isActive || streamer.isHandlingToolCall) return;
+      if (this.abortIfDocumentClosed(streamer)) return;
+      try {
+        if (this.streamTargetIsValid(streamer)) return;
+      } catch (error) {
+        log(`Stream target check failed: ${error}`);
+        return;
+      }
+      log(
+        "Assistant block no longer matches the streamed text, cancelling the stream",
+      );
+      this.cancelStreaming(streamer);
+    }, STREAM_TARGET_POLL_INTERVAL_MS);
   }
 
   /**
@@ -1045,6 +1092,9 @@ export class StreamingService {
     // and a streamer left isActive blocks every future stream on this document
     // until the extension is reloaded.
     let handedOffToRestart = false;
+    // Notices deletions of the assistant block between token batches, when nothing
+    // else is looking at the document.
+    const targetWatchdog = this.startStreamTargetWatchdog(streamer);
 
     try {
       log(
@@ -1831,6 +1881,7 @@ export class StreamingService {
         maxTokensReached = true; // Ensure we mark this for proper handling
       }
     } finally {
+      clearInterval(targetWatchdog);
       if (this.requestController === requestController) {
         this.requestController = undefined;
       }
@@ -1968,7 +2019,12 @@ export class StreamingService {
   private findBlockStartPosition(
     text: string,
     streamer: StreamerState,
+    // The watchdog asks three times a second, so it asks without logging.
+    quiet = false,
   ): number {
+    const trace = (message: string) => {
+      if (!quiet) log(message);
+    };
     if (streamer.streamAnchor !== undefined) {
       return streamer.streamAnchor;
     }
@@ -1976,7 +2032,7 @@ export class StreamingService {
     const assistantMarkers = findAllAssistantBlocks(text);
 
     if (assistantMarkers.length === 0) {
-      log("No assistant blocks found in document");
+      trace("No assistant blocks found in document");
       return -1;
     }
 
@@ -1997,19 +2053,19 @@ export class StreamingService {
           .trim();
 
         if (content.length === 0) {
-          log(
+          trace(
             `First streaming event: using first empty assistant block at position ${marker.contentStart}`,
           );
           return marker.contentStart;
         }
       }
 
-      log("No empty assistant blocks found for first streaming event");
+      trace("No empty assistant blocks found for first streaming event");
       return -1;
     } else {
       // For subsequent streaming events, use the last assistant block
       const lastMarker = assistantMarkers[assistantMarkers.length - 1];
-      log(
+      trace(
         `Subsequent streaming event: using last assistant block at position ${lastMarker.contentStart}`,
       );
       return lastMarker.contentStart;

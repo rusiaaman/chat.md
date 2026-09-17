@@ -508,6 +508,68 @@ async def test_an_edit_under_a_running_stream_stops_it(tmp_path: Path) -> None:
     assert "second" not in text
 
 
+async def test_a_deleted_block_stops_a_silent_stream_without_waiting_for_a_token(
+    tmp_path: Path,
+) -> None:
+    """The poll exists for exactly this: no tokens are coming to notice the edit."""
+    chat = make_chat(tmp_path / "a.chat.md")
+
+    class Slow(FakeClient):
+        def stream(
+            self, messages: Any, system_prompt: Any, tools: Any, *, base_dir: Any = None
+        ) -> Any:
+            async def generate() -> AsyncIterator[StreamEvent]:
+                yield TextDelta("first ")
+                await asyncio.sleep(10)
+                yield TextDelta("late")
+
+            return generate()
+
+    async def delete_block() -> None:
+        await asyncio.sleep(0.1)
+        chat.write_text("# %% user\nHi\n")
+
+    loop = asyncio.get_running_loop()
+    started = loop.time()
+    engine = streamer(chat, Slow())
+    _, result = await asyncio.wait_for(
+        asyncio.gather(delete_block(), engine.run(one_message(), "sys")), timeout=5
+    )
+
+    assert result.outcome is StreamOutcome.ABORTED
+    # Cancelled off the poll, not by the provider finally producing something.
+    assert loop.time() - started < 5
+    assert "late" not in chat.read_text()
+
+
+async def test_deleting_the_assistant_block_before_the_first_token_stops_the_stream(
+    tmp_path: Path,
+) -> None:
+    chat = make_chat(tmp_path / "a.chat.md")
+
+    class Silent(FakeClient):
+        def stream(
+            self, messages: Any, system_prompt: Any, tools: Any, *, base_dir: Any = None
+        ) -> Any:
+            async def generate() -> AsyncIterator[StreamEvent]:
+                await asyncio.sleep(10)
+                yield TextDelta("never")
+
+            return generate()
+
+    async def delete_block() -> None:
+        await asyncio.sleep(0.1)
+        chat.write_text("# %% user\nHi\n")
+
+    engine = streamer(chat, Silent())
+    _, result = await asyncio.wait_for(
+        asyncio.gather(delete_block(), engine.run(one_message(), "sys")), timeout=5
+    )
+
+    assert result.outcome is StreamOutcome.ABORTED
+    assert "never" not in chat.read_text()
+
+
 async def test_cancelling_stops_writing_but_keeps_what_landed(tmp_path: Path) -> None:
     chat = make_chat(tmp_path / "a.chat.md")
     engine = streamer(chat, FakeClient([TextDelta("kept "), Pause(), TextDelta("dropped")]))

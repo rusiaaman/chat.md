@@ -58,15 +58,55 @@ function itemInput(
 function itemResult(item: ThreadItem): string {
   switch (item.type) {
     case "command_execution":
-      return item.aggregated_output;
+      return (
+        item.aggregated_output ||
+        `Exited with code ${item.exit_code ?? 0}, no output`
+      );
     case "file_change":
-      return item.status === "failed" ? "File changes failed" : "Completed";
-    case "web_search":
+      return item.status === "failed"
+        ? "File changes failed"
+        : item.changes.map((c) => `${c.kind} ${c.path}`).join("\n") ||
+            "Completed";
+    case "web_search": {
+      // The SDK type carries only the query, but the wire payload of a standalone
+      // web search also carries the results, so pass them through when present
+      // rather than reporting the search as a bare "Completed".
+      const results = (item as { results?: unknown }).results;
+      if (results !== undefined && results !== null) {
+        return typeof results === "string"
+          ? results
+          : JSON.stringify(results, null, 2);
+      }
+      return item.query ? `Searched: ${item.query}` : "Completed";
+    }
     case "todo_list":
-      return "Completed";
+      return (
+        item.items
+          .map((todo) => `${todo.completed ? "[x]" : "[ ]"} ${todo.text}`)
+          .join("\n") || "Completed"
+      );
     default:
       return "Completed";
   }
+}
+
+/**
+ * Whether an item carries enough of its own input to be worth writing out.
+ *
+ * Codex emits an item as soon as the call is dispatched, and for several item
+ * types the fields that describe the call -- a web search's query above all --
+ * are still empty at that point and only arrive with the completed item. Writing
+ * the call on sight produced tool blocks with empty parameters, so a call whose
+ * input is still empty waits for the completed event instead.
+ */
+function hasInput(input: Record<string, unknown>): boolean {
+  return Object.values(input).some((value) => {
+    if (value === undefined || value === null) return false;
+    if (typeof value === "string") return value.trim().length > 0;
+    if (Array.isArray(value)) return value.length > 0;
+    if (typeof value === "object") return Object.keys(value).length > 0;
+    return true;
+  });
 }
 
 function appendDelta(
@@ -286,21 +326,30 @@ export class CodexSdkClient {
 
     const output: string[] = [];
     if (!tools.has(item.id)) {
-      tools.set(item.id, identity);
-      output.push(
-        encodeAgentToolEvent({
-          type: "tool_use",
-          id: item.id,
-          name: identity.name,
-          input:
-            item.type === "mcp_tool_call"
-              ? item.arguments && typeof item.arguments === "object"
-                ? (item.arguments as Record<string, unknown>)
-                : { value: item.arguments }
-              : itemInput(item, codexHome),
-          serverTool: identity.serverTool,
-        }),
-      );
+      // itemInput consumes recorded input for some item types, so it is read once,
+      // only when this call is about to be written out.
+      const input =
+        item.type === "mcp_tool_call"
+          ? item.arguments && typeof item.arguments === "object"
+            ? (item.arguments as Record<string, unknown>)
+            : item.arguments === undefined || item.arguments === null
+            ? {}
+            : { value: item.arguments }
+          : itemInput(item, codexHome);
+      // Hold the call back until it has parameters to show, at the latest until it
+      // completes -- by then every field the SDK reports is populated.
+      if (event.type === "item.completed" || hasInput(input)) {
+        tools.set(item.id, identity);
+        output.push(
+          encodeAgentToolEvent({
+            type: "tool_use",
+            id: item.id,
+            name: identity.name,
+            input,
+            serverTool: identity.serverTool,
+          }),
+        );
+      }
     }
     if (event.type !== "item.completed") return output;
 
