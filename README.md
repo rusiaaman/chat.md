@@ -209,6 +209,35 @@ You can also pass custom HTTP headers (e.g. for authentication):
 }
 ```
 
+#### Example: You.com web search
+
+[You.com](https://you.com) runs a remote MCP server for web search and page-content extraction, so any model in a chat can pull in current information with citations. The basic `you-search` tool works without an API key via the free profile:
+
+```json
+"chatmd.mcpServers": {
+  "you": {
+    "url": "https://api.you.com/mcp?profile=free",
+    "transport": "streamable-http"
+  }
+}
+```
+
+For the full toolset (`you-search` plus `you-contents` for reading pages as markdown/HTML), use the authenticated endpoint with an API key from [you.com/platform/api-keys](https://you.com/platform/api-keys):
+
+```json
+"chatmd.mcpServers": {
+  "you": {
+    "url": "https://api.you.com/mcp",
+    "transport": "streamable-http",
+    "headers": {
+      "Authorization": "Bearer YOUR_YDC_API_KEY"
+    }
+  }
+}
+```
+
+The same entries work for the Python CLI: `chatmd setup` imports `chatmd.mcpServers` from VS Code settings into `~/.config/chat.md/config.json`, or you can add them there directly.
+
 #### Transport auto-detection
 
 By default, the `transport` field is `"auto"` — chat.md will try the new Streamable HTTP transport first, and automatically fall back to the legacy SSE transport if the server doesn't support it. You can explicitly set the transport to `"streamable-http"`, `"sse"`, or `"auto"`:
