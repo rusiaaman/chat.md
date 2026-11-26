@@ -189,14 +189,18 @@ export function isDocumentOpenInTab(document: vscode.TextDocument): boolean {
   const target = document.uri.toString();
   return vscode.window.tabGroups.all.some((group) =>
     group.tabs.some((tab) => {
-      const input = tab.input as {
-        uri?: vscode.Uri;
-        original?: vscode.Uri;
-        modified?: vscode.Uri;
-      };
-      return [input.uri, input.original, input.modified].some(
-        (uri) => uri?.toString() === target,
-      );
+      // tab.input is undefined for tab kinds the API can't represent.
+      const input = tab.input;
+      const uris =
+        input instanceof vscode.TabInputText ||
+        input instanceof vscode.TabInputCustom ||
+        input instanceof vscode.TabInputNotebook
+          ? [input.uri]
+          : input instanceof vscode.TabInputTextDiff ||
+              input instanceof vscode.TabInputNotebookDiff
+            ? [input.original, input.modified]
+            : [];
+      return uris.some((uri) => uri.toString() === target);
     }),
   );
 }
