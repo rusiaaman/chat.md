@@ -385,6 +385,8 @@ export class StreamingService {
   private startStreamTargetWatchdog(streamer: StreamerState): NodeJS.Timeout {
     return setInterval(() => {
       if (!streamer.isActive || streamer.isHandlingToolCall) return;
+      // A write in flight changes the document before its token history.
+      if (this.lock.isHeld) return;
       if (this.abortIfDocumentClosed(streamer)) return;
       try {
         if (this.streamTargetIsValid(streamer)) return;
@@ -920,7 +922,7 @@ export class StreamingService {
   ): Promise<void> {
     if (this.abortIfDocumentClosed(streamer)) return;
     const text = this.document.getText();
-    const blockStart = this.findBlockStartPosition(text, streamer);
+    const blockStart = this.findBlockStartPosition(text, streamer, false);
 
     if (blockStart === -1) {
       log("Could not find position to insert tool_execute block");
@@ -2020,7 +2022,7 @@ export class StreamingService {
     text: string,
     streamer: StreamerState,
     // The watchdog asks three times a second, so it asks without logging.
-    quiet = false,
+    quiet: boolean,
   ): number {
     const trace = (message: string) => {
       if (!quiet) log(message);

@@ -5,6 +5,10 @@ export class Lock {
   private isLocked: boolean = false;
   private queue: Array<() => void> = [];
 
+  public get isHeld(): boolean {
+    return this.isLocked;
+  }
+
   /**
    * Acquire the lock - will wait if already locked
    * Returns Promise that resolves when lock is acquired
