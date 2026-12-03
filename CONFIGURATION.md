@@ -29,7 +29,7 @@ Configuration defined in VS Code settings for a specific API provider:
     "anthropic-high": {
       "type": "anthropic",
       "apiKey": "your-api-key",
-      "model_name": "claude-3-5-haiku-latest",
+      "model_name": "claude-haiku-4-5",
       "reasoningEffort": "medium",
       "maxTokens": 6000,
       "maxThinkingTokens": 18000
