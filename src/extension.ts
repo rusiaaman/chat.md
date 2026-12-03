@@ -1369,11 +1369,9 @@ export function activate(contextParam: vscode.ExtensionContext) {
       let modelSuggestions: string[] = [];
       if (selectedProvider === "anthropic") {
         modelSuggestions = [
-          "claude-3-opus-20240229",
-          "claude-3-sonnet-20240229",
-          "claude-3-haiku-20240307",
-          "claude-3-5-sonnet-20240620",
-          "claude-3-5-haiku-latest",
+          "claude-opus-4-6",
+          "claude-sonnet-4-6",
+          "claude-haiku-4-5",
         ];
       } else if (selectedProvider === "openai") {
         modelSuggestions = [

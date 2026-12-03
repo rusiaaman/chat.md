@@ -59,7 +59,7 @@ from .native_tools import (
 logger = logging.getLogger(__name__)
 
 #: Matches the TS fallback exactly; used when no model is configured anywhere.
-DEFAULT_MODEL = "claude-3-5-haiku-latest"
+DEFAULT_MODEL = "claude-haiku-4-5"
 _INTERLEAVED_THINKING_BETA = "interleaved-thinking-2025-05-14"
 _CONTINUING_PLACEHOLDER = "[continuing]"
 _MIN_THINKING_BUDGET_TOKENS = 1024

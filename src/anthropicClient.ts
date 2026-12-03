@@ -72,7 +72,7 @@ export class AnthropicClient {
       }
 
       // Use fallback if needed
-      modelName = modelName || "claude-3-5-haiku-latest";
+      modelName = modelName || "claude-haiku-4-5";
       const native = usesNativeTools(modelName);
 
       const systemPromptToUse =
